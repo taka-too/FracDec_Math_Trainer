@@ -222,7 +222,7 @@
 <body>
 <header>
   <div class="row">
-    <div class="title">分数×少数ミックス四則演算トレーナー <span class="pill" id="verPill">vNext / build 5.1</span></div>
+    <div class="title">分数×少数ミックス四則演算トレーナー <span class="pill" id="verPill">vNext / build 5.2-fixed22</span></div>
     <div class="spacer"></div>
     <div class="pill" id="modePill">モード: 10問セット</div>
     <div class="pill" id="lvPill">Lv 1</div>
@@ -272,7 +272,12 @@
         <label>Next</label>
         <button class="ok" id="nextBtn" disabled>次へ（クリア後）</button>
       </div>
-      <div class="control w4">
+      
+<div class="control w2">
+  <label>Answer</label>
+  <button class="ok" id="answerBtn">答えへ（約分不可なら）</button>
+</div>
+<div class="control w4">
         <label>進捗</label>
         <div class="row">
           <div class="pill" id="progressPill">1 / 10</div>
@@ -397,6 +402,8 @@
 
   // ---------- Token / AST ----------
   let _id = 1;
+  let TOKEN_SEQ = 0;
+  let FACTOR_ORD_SEQ = 0;
   const uid = (p="id") => `${p}_${(_id++).toString(36)}_${Math.random().toString(36).slice(2,6)}`;
 
   const makeToken = ({num, den, state, displayNum, displayDen, decimalStr, decimalK}) => {
@@ -405,6 +412,7 @@
     if (den < 0n) { num = -num; den = -den; }
     const t = {
       id: uid("tok"),
+      seq: (++TOKEN_SEQ),
       num, den,
       state, // "integer" | "fraction" | "decimal"
       displayNum: displayNum !== undefined ? BI(displayNum) : num,
@@ -425,12 +433,12 @@
   // Node constructors
   const NNumber = (token) => ({ type:"Number", id: uid("n"), tokenId: token.id });
   const NSum = (terms) => ({ type:"Sum", id: uid("s"), terms }); // terms: [{sign:+1|-1, expr:Node}]
-  const NProd = (factors) => ({ type:"Prod", id: uid("p"), factors }); // factors: [{denSide:boolean, expr:Node}]
+  const NProd = (factors) => ({ type:"Prod", id: uid("p"), factors }); // factors: [{denSide:boolean, ord:number, expr:Node}]
   const NGroup = (expr) => ({ type:"Group", id: uid("g"), expr });
 
   // ---------- Game state ----------
   const State = {
-    build: "5.1",
+    build: "5.2-fixed2",
     mode: "set10",
     level: 1,
     negative: "off",
@@ -463,6 +471,7 @@
   const undoBtn = $("undoBtn");
   const resetBtn = $("resetBtn");
   const nextBtn = $("nextBtn");
+  const answerBtn = $("answerBtn");
   const howBtn = $("howBtn");
   const howOv = $("howOv");
   const howClose = $("howClose");
@@ -618,7 +627,103 @@
     return true;
   };
 
-  // ---------- Messaging ----------
+  
+// ---------- Answer jump (skip to final when no further reduction) ----------
+const containsSumNode = (node) => {
+  if (!node) return false;
+  if (node.type === "Sum") return true;
+  if (node.type === "Group") return containsSumNode(node.expr);
+  if (node.type === "Prod") return node.factors.some(f => containsSumNode(f.expr));
+  return false;
+};
+
+const displayProducts = (node) => {
+  // Returns displayed numerator/denominator products without auto-reduction.
+  // Supports Group / Prod / Number only.
+  if (!node) return { ok:false, reason:"式が空です。" };
+
+  if (node.type === "Group") return displayProducts(node.expr);
+
+  if (node.type === "Number"){
+    const t = getToken(node.tokenId);
+    if (!t) return { ok:false, reason:"トークンが見つかりません。" };
+    if (t.state === "decimal") return { ok:false, reason:"先に小数を分数に展開してください（小数は必ず押せます）。" };
+    return { ok:true, num: t.displayNum, den: t.displayDen };
+  }
+
+  if (node.type === "Prod"){
+    let num = 1n, den = 1n;
+    for (const f of node.factors){
+      const r = displayProducts(f.expr);
+      if (!r.ok) return r;
+      const a = r.num, b = r.den;
+      if (!f.denSide){
+        num *= a; den *= b;
+      } else {
+        // divide by (a/b) => multiply by (b/a)
+        num *= b; den *= a;
+      }
+    }
+    if (den === 0n) return { ok:false, reason:"分母が0になっています。" };
+    if (den < 0n){ num = -num; den = -den; }
+    return { ok:true, num, den };
+  }
+
+  return { ok:false, reason:"まだ計算を進めてください（複雑な式が残っています）。" };
+};
+
+const canAnswerJump = () => {
+  if (containsSumNode(State.root)){
+    return { ok:false, reason:"先に + / - を計算してから Answer を押してください。" };
+  }
+  const r = displayProducts(State.root);
+  if (!r.ok) return r;
+
+  const g = gcdBI(absBI(r.num), absBI(r.den));
+  if (g !== 1n){
+    return { ok:false, reason:`まだ約分できます（共通因子 ${g.toString()} あり）。` };
+  }
+  return { ok:true, reason:"" };
+};
+
+const applyAnswerJump = () => {
+  const gate = canAnswerJump();
+  if (!gate.ok){
+    setMsg(gate.reason || "まだ答えに進めません。", "warn");
+    return;
+  }
+
+  const before = safeEval();
+  pushUndo();
+
+  const r = evalNode(State.root); // reduced rational
+  const tok = makeToken({
+    num: r.n, den: r.d,
+    state: (r.d === 1n ? "integer" : "fraction"),
+    displayNum: r.n, displayDen: r.d
+  });
+  State.tokens[tok.id] = tok;
+  State.root = NNumber(tok);
+  State.selection = [];
+  State.addStages = {};
+  State.root = simplifyMin(State.root);
+
+  if (State.negative === "off" && tok.num < 0n){
+    setMsg("負の数OFFのため、この操作はできません。", "warn");
+    popUndo(); render(); return;
+  }
+
+  const after = safeEval();
+  if (!ratEq(before, after)){
+    setMsg("⚠️ エラー: 値が変わってしまったため、1手戻しました。", "bad");
+    popUndo();
+  } else {
+    setMsg("答えへ移動しました（これ以上約分できない状態）。", "good");
+  }
+  render();
+};
+
+// ---------- Messaging ----------
   const setMsg = (text, kind="") => {
     State.msg = { text, kind };
     msgEl.classList.remove("good","bad","warn");
@@ -846,54 +951,57 @@
       return span;
     }
 
-    if (node.type === "Prod"){
-      const numFactors = [];
-      const denFactors = [];
-      node.factors.forEach((f, i) => {
-        if (f.denSide) denFactors.push({f,i});
-        else numFactors.push({f,i});
-      });
+if (node.type === "Prod"){
+  const items = node.factors.map((f,i) => ({ f, i, ord: (f.ord ?? i) }));
+  items.sort((a,b) => (a.ord - b.ord) || (a.i - b.i));
 
-      const renderFactorExpr = (factor, idx) => {
-        const side = factor.denSide ? (effSide==="num" ? "den" : "num") : effSide;
-        const childCtx = {
-          effSide: side,
-          prodCtx: { prodId: node.id, factorIndex: idx, denSide: factor.denSide }
-        };
-        return renderNode(factor.expr, childCtx);
-      };
+  const renderFactorExpr = (factor, idx) => {
+    const side = factor.denSide ? (effSide==="num" ? "den" : "num") : effSide;
+    const childCtx = {
+      effSide: side,
+      prodCtx: { prodId: node.id, factorIndex: idx, denSide: factor.denSide }
+    };
+    return renderNode(factor.expr, childCtx);
+  };
 
-      numFactors.forEach((it, k) => {
-        if (k > 0){
-          const op = document.createElement("span");
-          op.className = "op disabled";
-          op.textContent = "×";
-          span.appendChild(op);
-        }
-        span.appendChild(renderFactorExpr(it.f, it.i));
-      });
+  // If the first factor is denominator-side, show leading "1" so that "÷" makes sense.
+  const needsLeadingOne = items.length > 0 && items[0].f.denSide;
 
-      denFactors.forEach((it) => {
-        const op = document.createElement("span");
-        op.className = "op";
-        op.textContent = "÷";
+  if (items.length === 0){
+    const one = document.createElement("span");
+    one.className = "numToken one";
+    one.textContent = "1";
+    span.appendChild(one);
+    return span;
+  }
+
+  if (needsLeadingOne){
+    const one = document.createElement("span");
+    one.className = "numToken one";
+    one.textContent = "1";
+    span.appendChild(one);
+  }
+
+  items.forEach((it, k) => {
+    const needOp = (k > 0) || needsLeadingOne;
+    if (needOp){
+      const op = document.createElement("span");
+      op.className = "op" + (it.f.denSide ? "" : " disabled");
+      op.textContent = it.f.denSide ? "÷" : "×";
+      if (it.f.denSide){
         op.title = "クリックで逆数化（÷→×）";
         op.addEventListener("click", (e) => {
           e.stopPropagation();
           applyInvertDivision(node.id, it.i);
         });
-
-        span.appendChild(op);
-        span.appendChild(renderFactorExpr(it.f, it.i));
-      });
-
-      if (numFactors.length === 0){
-        const oneTok = makeToken({num:1n, den:1n, state:"integer"});
-        State.tokens[oneTok.id] = oneTok;
-        span.insertBefore(renderNumberToken({tokenId: oneTok.id, effSide}), span.firstChild);
       }
-      return span;
+      span.appendChild(op);
     }
+    span.appendChild(renderFactorExpr(it.f, it.i));
+  });
+
+  return span;
+}
 
     if (node.type === "Sum"){
       node.terms.forEach((t, i) => {
@@ -1345,7 +1453,7 @@
 
     const keep = Math.min(ia, ib);
     const drop = Math.max(ia, ib);
-    p.factors[keep] = { denSide: p.factors[keep].denSide, expr: NNumber(newTok) };
+    p.factors[keep] = { denSide: p.factors[keep].denSide, ord: p.factors[keep].ord, expr: NNumber(newTok) };
     p.factors.splice(drop, 1);
 
     State.root = simplifyMin(State.root);
@@ -1528,14 +1636,26 @@ const generatePuzzle = () => {
   const lv = State.level;
 
   // ---- User constraints ----
-  const LIMIT = 100000n;        // 6桁以上NG（>=100000）
+  const HARD_LIMIT = 100000n;        // internal guard to keep generation sane
+  const VISIBLE_LIMIT = 10n * (1n << BigInt(lv)); // per-level cap for displayed numerator/denominator (fractions only)
   const MAX_NUMTOK = 12;        // 全体の数トークン上限（読みやすさ）
   const MAX_TRIES = 800;        // 再生成回数
 
   const primePool = [2,3,5,7,11,13,17,19,23,29,31,37];
 
   const pickWeightedPrime = () => {
-    const weights = primePool.map(p => 1 / p);
+    // Difficulty tuning:
+    // - Prefer small primes (2..5) strongly
+    // - Prefer <=10 slightly
+    // - De-emphasize >10 slightly
+    const weightOf = (p) => {
+      const base = 1 / p;           // keep the "smaller primes more likely" shape
+      if (p <= 5)  return base * 3.2;  // much more likely: 2,3,5
+      if (p <= 10) return base * 1.5;  // a bit more likely: 7
+      return base * 0.65;              // a bit less likely: 11+
+    };
+
+    const weights = primePool.map(p => weightOf(p));
     const sum = weights.reduce((a,b)=>a+b,0);
     let r = Math.random() * sum;
     for (let i=0;i<primePool.length;i++){
@@ -1673,8 +1793,8 @@ const generatePuzzle = () => {
     if (digits % scale === 0n) return null;
 
     // bounds
-    if (absBI(digits) >= LIMIT) return null;
-    if (scale >= LIMIT) return null;
+    if (absBI(digits) >= HARD_LIMIT) return null;
+    if (scale >= HARD_LIMIT) return null;
 
     // build string
     const neg = digits < 0n;
@@ -1711,7 +1831,7 @@ const generatePuzzle = () => {
     const den2 = v*t2;
 
     if (A === 0n || C === 0n) return null;
-    if (A >= LIMIT || C >= LIMIT || den1 >= LIMIT || den2 >= LIMIT) return null;
+    if (A > VISIBLE_LIMIT || C > VISIBLE_LIMIT || den1 > VISIBLE_LIMIT || den2 > VISIBLE_LIMIT) return null;
 
     const sign = (rr.n < 0n) ? -1n : 1n;
 
@@ -1732,8 +1852,17 @@ const generatePuzzle = () => {
       // integers are not allowed in generated problems
       if (t.state === "integer") return true;
       if (t.displayDen === 1n) return true;
-      if (absBI(t.displayNum) >= LIMIT) return true;
-      if (absBI(t.displayDen) >= LIMIT) return true;
+
+      // Per-level cap: suppress large numbers that appear as fraction parts on screen.
+      // Decimals are excluded here because large numerator/denominator may appear only after user expands them (which is OK).
+      if (t.state !== "decimal"){
+        if (absBI(t.displayNum) > VISIBLE_LIMIT) return true;
+        if (absBI(t.displayDen) > VISIBLE_LIMIT) return true;
+      }
+
+      // Hard guard (prevents pathological internal growth even for decimals)
+      if (absBI(t.num) >= HARD_LIMIT) return true;
+      if (absBI(t.den) >= HARD_LIMIT) return true;
     }
     return false;
   };
@@ -1784,7 +1913,7 @@ const generatePuzzle = () => {
 
       // reject integer factors outright
       if (r.d === 1n) { usedNumTok = 999; break; }
-      if (absBI(r.n) >= LIMIT || absBI(r.d) >= LIMIT) { usedNumTok = 999; break; }
+      if (absBI(r.n) >= HARD_LIMIT || absBI(r.d) >= HARD_LIMIT) { usedNumTok = 999; break; }
 
       // decimal factor (finite, non-integer)
       if (Math.random() < decProb){
@@ -1797,9 +1926,9 @@ const generatePuzzle = () => {
             decimalK: dec.k,
           });
           // still must not exceed bounds
-          if (absBI(tok.num) < LIMIT && absBI(tok.den) < LIMIT && tok.den !== 1n){
+          if (absBI(tok.num) < HARD_LIMIT && absBI(tok.den) < HARD_LIMIT && tok.den !== 1n){
             State.tokens[tok.id] = tok;
-            factors.push({ denSide: (i>0 && s[i]===-1), expr: NNumber(tok) });
+            factors.push({ denSide: (i>0 && s[i]===-1), ord:(++FACTOR_ORD_SEQ), expr: NNumber(tok) });
             usedNumTok += 1;
             continue;
           }
@@ -1809,7 +1938,7 @@ const generatePuzzle = () => {
       // fraction token displayed as normal fraction
       const tok = makeToken({ num: r.n, den: r.d, state:"fraction", displayNum: r.n, displayDen: r.d });
       State.tokens[tok.id] = tok;
-      factors.push({ denSide: (i>0 && s[i]===-1), expr: NNumber(tok) });
+      factors.push({ denSide: (i>0 && s[i]===-1), ord:(++FACTOR_ORD_SEQ), expr: NNumber(tok) });
       usedNumTok += 1;
     }
     if (usedNumTok >= 999) continue;
@@ -1829,7 +1958,7 @@ const generatePuzzle = () => {
         const split = buildSumSplit(ratNorm(t.num, t.den));
         if (!split) continue;
 
-        factors[idx] = { denSide: f.denSide, expr: split };
+        factors[idx] = { denSide: f.denSide, ord: f.ord, expr: split };
         usedNumTok += 1;
       }
     }
@@ -1908,10 +2037,22 @@ const generatePuzzle = () => {
   };
 
   const restartSet10 = () => {
+    // Ensure counters are fully reset when restarting a finished 10-question set.
+    State.mode = "set10";
+    modeSel.value = "set10";
+    State.setTotal = 10;
+
     State.qIndex = 1;
     State.correct = 0;
     State.streak = 0;
     State.endlessPlusStep = 0;
+
+    // also clear transient UI state
+    State.swapMode = false;
+    State.selection = [];
+    State.addStages = {};
+    State.undoStack = [];
+
     generatePuzzle();
     resultOv.classList.remove("show");
     setMsg("10問セットを最初から開始しました。", "good");
@@ -1962,6 +2103,14 @@ const generatePuzzle = () => {
 
   resetBtn.addEventListener("click", () => doReset());
   nextBtn.addEventListener("click", () => goNext());
+
+  answerBtn.addEventListener("click", () => {
+    if (State.swapMode){
+      setMsg("入れ替えモード中は Answer は使えません。計算モードに戻してください。", "warn");
+      return;
+    }
+    applyAnswerJump();
+  });
 
   howBtn.addEventListener("click", () => howOv.classList.add("show"));
   howClose.addEventListener("click", () => howOv.classList.remove("show"));
